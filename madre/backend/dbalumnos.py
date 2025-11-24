@@ -59,32 +59,95 @@ class dbalumnos:
     # MÉTODO: editar_alumno
     # DESCRIPCIÓN: Actualiza los datos de un alumno existente.
     # ---------------------------------------------------
-    def editar_alumno(self, alumno):
+    def editar_alumno(self, alumno) -> bool:
+        """
+        Actualiza datos de un alumno por su ID.
+        Tolera campos opcionales/vacíos y normaliza tipos antes de UPDATE.
+        Devuelve True si se actualizó al menos 1 fila.
+        """
         try:
             self.con = con.conexion()
             self.conn = self.con.open()
             self.cursor = self.conn.cursor()
 
-            # Sentencia SQL para actualizar campos del alumno
-            sql = "UPDATE alumnos SET nombre=%s, nomina=%s, profesor_id=%s, horario=%s WHERE id=%s"
-            datos = (alumno.nombre, alumno.nomina, alumno.codpro, alumno.horario, alumno.codigo)
+            alumno_id = int(alumno.codigo)
+
+            # ----- Normalización de tipos -----
+            # nombre / horario: si vienen ""
+            nombre  = alumno.nombre.strip()  if isinstance(alumno.nombre, str)  and alumno.nombre.strip()  != "" else alumno.nombre
+            horario = alumno.horario.strip() if isinstance(alumno.horario, str) and alumno.horario.strip() != "" else alumno.horario
+
+            nomina_val = getattr(alumno, "nomina", None)
+            if isinstance(nomina_val, str) and nomina_val.strip() == "":
+                nomina_val = None
+            else:
+                # Intenta castear a int; si no se puede
+                try:
+                    if nomina_val is not None:
+                        nomina_val = int(nomina_val)
+                except Exception:
+                    # se queda como string si tu columna es TEXT
+                    pass
+
+            # codpro (profesor_id)
+            profesor_id = getattr(alumno, "codpro", None)
+            if isinstance(profesor_id, str) and profesor_id.strip() == "":
+                profesor_id = None
+            elif profesor_id is not None:
+                profesor_id = int(profesor_id)
+
+            # ----- UPDATE clásico
+            sql = """
+                UPDATE alumnos
+                    SET nombre = %s,
+                        nomina = %s,
+                        profesor_id = %s,
+                        horario = %s
+                WHERE id = %s
+            """
+            datos = (
+                nombre,
+                nomina_val,
+                profesor_id,
+                horario,
+                alumno_id,
+            )
 
             self.cursor.execute(sql, datos)
+            afectadas = self.cursor.rowcount
             self.conn.commit()
+            return afectadas > 0
 
         except psycopg2.Error as e:
-            print(f"Error al editar alumno: {e}")
-            raise  # Relanza la excepción si se requiere manejar más arriba
-
+            code = getattr(e, "pgcode", None)
+            # 22P02: error de casteo (ej. texto en columna INTEGER)
+            if code == "22P02":
+                print("Error: formato inválido (p.ej. 'nomina' texto en columna entera).")
+                self.conn.rollback()
+                return False
+            elif code == "23503":  # FK
+                print("Error: profesor_id no existe (violación de llave foránea).")
+                self.conn.rollback()
+                return False
+            elif code == "23505":  # UNIQUE
+                print("Error: registro duplicado (violación UNIQUE).")
+                self.conn.rollback()
+                return False
+            elif code == "23514":  # CHECK
+                print("Error: restricción CHECK fallida.")
+                self.conn.rollback()
+                return False
+            else:
+                print(f"Error general al editar alumno: {code} -> {e}")
+                if self.conn:
+                    self.conn.rollback()
+                raise
         finally:
-            # Cierra recursos de manera segura
             try:
                 self.cursor.close()
                 self.conn.close()
             except Exception:
                 pass
-
-
     # ---------------------------------------------------
     # MÉTODO: eliminar_alumno
     # DESCRIPCIÓN: Elimina un registro de alumno usando su código.

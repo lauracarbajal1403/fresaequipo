@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Form, Request, Path
+from fastapi import FastAPI, Form, Request,HTTPException, Path
 from pydantic import BaseModel
 from dbgrupos import dbgrupos
 from dbalumnos import dbalumnos
@@ -9,13 +9,14 @@ from fastapi.staticfiles import StaticFiles
 from conexion import conexion
 from dbmodulos import dbmodulos
 import os
-
+from typing import List, Optional
+from fastapi import Body
+from dbcalificaciones import dbcalificaciones
 # ==============================
 # INSTANCIAR LA APLICACIÓN FASTAPI
 # ==============================
 # Punto de entrada del backend. Aquí se configuran middlewares, rutas y modelos.
 app = FastAPI()
-
 # ==============================
 # INSTANCIAS DE CAPA DE DATOS
 # ==============================
@@ -24,7 +25,7 @@ db_modulos = dbmodulos()
 db_grupos = dbgrupos()
 db_alumnos = dbalumnos()
 db_profesores = dbprofesores()
-
+db_calif = dbcalificaciones()
 # ==============================
 # CORS
 # ==============================
@@ -167,10 +168,11 @@ def read_crudmodulos():
     with open(modulos_file, "r", encoding="utf-8") as f1:
         modulos = f1.read()
     return HTMLResponse(modulos)
+
 # ==============================
 # MODELOS (Pydantic)
 # ==============================
-# Definen la forma de los datos que entran/salen en endpoints.
+# Definen la forma de los datos que entran/salen en endpoints.    
 class loginData(BaseModel):
     id: int
     contrasenia: str
@@ -193,6 +195,11 @@ class Profesor(BaseModel):
     horario: str
     contrasenia: str
     contacto: int
+    
+class CalificacionIn(BaseModel):
+    modulo_nivel: str
+    calificacion: Optional[float] = None
+    observaciones: Optional[str] = None
 
 class Modulo(BaseModel):
     nivel: str
@@ -251,14 +258,59 @@ def get_alumnos():
             except Exception:
                 pass
 
-@app.get("/buscaralumno")
-def get_alumno(nombre: str = Path(...)):
+from typing import Optional
+from fastapi import Body
+
+@app.post("/buscar_alumno")
+def buscar_alumno_endpoint(payload: dict = Body(...)):
     """
-    Obtiene un alumno por su nombre.
-    - Retorna objeto con datos del alumno.
+    Busca alumnos por nombre (parcial, case-insensitive) y/o estado.
+    Recibe JSON: { "nombre": "...", "estado": "Activo|Inactivo|''" }
     """
-    alumno = db_alumnos.buscar_alumno(nombre)
-    return alumno
+    nombre = (payload.get("nombre") or "").strip()
+    estado = (payload.get("estado") or "").strip()
+
+    try:
+        conx = conexion()
+        conn = conx.open()
+        cur = conn.cursor()
+
+        sql = """
+            SELECT id, nombre, nomina, profesor_id, horario, estado
+              FROM alumnos
+             WHERE ($1 = '' OR LOWER(nombre) LIKE LOWER('%' || $1 || '%'))
+               AND ($2 = '' OR estado = $2)
+             ORDER BY id DESC
+        """
+        # Si usas psycopg2 puro, cambia $1/$2 por %s y arma los parámetros:
+        sql = """
+            SELECT id, nombre, nomina, profesor_id, horario, estado
+              FROM alumnos
+             WHERE (%s = '' OR LOWER(nombre) LIKE LOWER('%%' || %s || '%%'))
+               AND (%s = '' OR estado = %s)
+             ORDER BY id DESC
+        """
+        cur.execute(sql, (nombre, nombre, estado, estado))
+        rows = cur.fetchall()
+
+        alumnos = [{
+            "codigo": r[0],
+            "nombre": r[1],
+            "nomina": r[2],
+            "codpro": r[3],
+            "horario": r[4],
+            "estado": r[5],
+        } for r in rows]
+
+        return {"alumnos": alumnos}
+    except Exception as e:
+        return {"error": str(e)}
+    finally:
+        try:
+            cur.close()
+            conn.close()
+        except Exception:
+            pass
 
 @app.get("/buscarestado")
 def estado_alumno(estado: str = Path(...)):
@@ -292,28 +344,41 @@ def agregar_alumno(
     db_alumnos.nuevo_alumno(alumno)
     return {"mensaje": "Alumno agregado correctamente"}
 
-
 @app.post("/editar_alumno/{codigo}")
 def editar_alumno(
-    codigo: int,
+    codigo: int = Path(..., description="ID del alumno a editar"),
     nombre: str = Form(...),
     horario: str = Form(...),
-    nomina: int | None = Form(None),
+    nomina: str | None = Form(None),      # puede venir vacío
     codpro: int | None = Form(None),
 ):
     """
     Actualiza un alumno existente (identificado por 'codigo').
-    - Recibe campos por form-data y delega edición a db_alumnos.editar_alumno.
+    Recibe campos por form-data y delega edición a db_alumnos.editar_alumno.
     """
-    class A: pass
+    class A: ...
     a = A()
-    a.codigo = codigo
-    a.nombre = nombre
-    a.horario = horario
-    a.nomina = nomina
-    a.codpro = codpro
-    db_alumnos.editar_alumno(a)
-    return {"mensaje": "Alumno actualizado"}
+    a.codigo  = int(codigo)
+    a.nombre  = nombre.strip()
+    a.horario = horario.strip()
+
+    # --- NORMALIZA NOMINA ---
+    if isinstance(nomina, str) and nomina.strip() == "":
+        a.nomina = None
+    else:
+        a.nomina = nomina
+
+    # --- VALIDACIÓN DE codpro ---
+    a.codpro  = int(codpro) if codpro is not None else None
+    if a.codpro is None:
+        raise HTTPException(status_code=422, detail="codpro (profesor_id) es obligatorio")
+
+    ok = db_alumnos.editar_alumno(a)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Alumno no encontrado o sin cambios")
+
+    return {"status": "ok", "mensaje": "Alumno actualizado"}
+
 
 @app.delete("/eliminar_alumno/{codigo}")
 def eliminar_alumno(codigo: int):
@@ -322,6 +387,17 @@ def eliminar_alumno(codigo: int):
     """
     db_alumnos.eliminar_alumno(codigo)
     return {"mensaje": "Alumno eliminado"}
+
+@app.get("/alumnos/{alumno_id}/calificaciones")
+def get_calificaciones(alumno_id: int):
+    rows = db_calif.obtener_por_alumno(alumno_id)
+    promedio = db_calif.promedio_alumno(alumno_id)
+    return {"calificaciones": rows, "promedio": promedio}
+
+@app.post("/alumnos/{alumno_id}/calificaciones")
+def upsert_calificaciones(alumno_id: int, payload: List[CalificacionIn]):
+    ok = db_calif.upsert_lista(alumno_id, [p.model_dump() for p in payload])
+    return {"ok": ok}
 
 # ==============================
 # ENDPOINTS: PROFESORES

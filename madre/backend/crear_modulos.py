@@ -5,10 +5,10 @@ cur = None
 try:
     # Conexión a la base de datos
     conn = psycopg2.connect(
-        host="dpg-d3c6aab7mgec73a8p0dg-a.oregon-postgres.render.com",
-        database="dbprofesores_x3qm",
-        user="dbprofesores_x3qm_user",
-        password="fi9u9iDsuXDPfSzZDPyijSpLVCn5K3rY",
+        user="nueva_61o2_user",
+        password="NXux3xCUMG2a25MCM81QlipZR1lxiq3J",
+        database="nueva_61o2",
+        host="dpg-d4i87humcj7s73ceu890-a.oregon-postgres.render.com",
         port=5432
     )
     cur = conn.cursor()
